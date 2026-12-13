@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pest Patrol</title>
+  <style>
+    body {
+      margin: 0;
+      background: #222;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      gap: 12px;
+      min-height: 100vh;
+      padding: 12px;
+      box-sizing: border-box;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      max-width: 800px;
+      height: auto;
+      border: 4px solid #111;
+      touch-action: none;
+    }
+    /* Phone-sized screens: show the "Best on a computer" message */
+    #phone-msg {
+      display: none;
+      width: 100%;
+      max-width: 800px;
+      box-sizing: border-box;
+      background: #d9423a;
+      color: #fff3d6;
+      font-family: Arial, sans-serif;
+      font-size: 16px;
+      text-align: center;
+      padding: 12px 16px;
+      border: 4px solid #111;
+    }
+    @media (max-width: 700px) {
+      #phone-msg {
+        display: block;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="phone-msg">Best on a computer. Please open Pest Patrol on a laptop or desktop for the full game.</div>
+  <canvas id="game" width="800" height="500"></canvas>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const W = 800;
+    const H = 500;
+
+    const MAX_BUGS = 6;     // how many mosquitoes stay on screen
+    const BUG_LIFE = 4;     // seconds before a mosquito flies away
+    const ROUND_TIME = 60;  // seconds per round
+
+    // Game states: 'start', 'playing', 'over'
+    let state = 'start';
+    let score = 0;
+    let timeLeft = ROUND_TIME;
+
+    let bugs = [];
+    let puffs = [];
+    let mouse = { x: W / 2, y: H / 2, inside: false };
+
+    // The button used on the start and result screens
+    const buttonRect = { x: 300, y: 290, w: 200, h: 50 };
+
+    // ---------- Sound (Web Audio, no sound files) ----------
+    let audioCtx = null;
+
+    // Creates the audio system the first time it's needed.
+    // Browsers only allow sound after the player has clicked something.
+    function getAudio() {
+      if (!audioCtx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return null;
+        audioCtx = new AC();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+      return audioCtx;
+    }
+
+    // Plays one short tone that slides from freq to endFreq
+    function beep(freq, endFreq, duration, type, volume, delay) {
+      const ac = getAudio();
+      if (!ac) return;
+      const start = ac.currentTime + (delay || 0);
+      const osc = ac.createOscillator();
+      const gain = ac.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, start);
+      osc.frequency.exponentialRampToValueAtTime(endFreq, start + duration);
+      gain.gain.setValueAtTime(volume, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+      osc.connect(gain);
+      gain.connect(ac.destination);
+      osc.start(start);
+      osc.stop(start + duration);
+    }
+
+    function playShootSound() {
+      beep(900, 300, 0.08, 'square', 0.08, 0);          // quick "pew"
+    }
+
+    function playHitSound() {
+      beep(400, 1200, 0.15, 'triangle', 0.15, 0);       // rising "pop"
+    }
+
+    function playGameOverSound() {
+      beep(523, 523, 0.15, 'triangle', 0.15, 0);        // three falling notes
+      beep(392, 392, 0.15, 'triangle', 0.15, 0.15);
+      beep(262, 262, 0.4, 'triangle', 0.15, 0.3);
+    }
+
+    // ---------- Input ----------
+
+    // Convert mouse position on the page into canvas coordinates
+    function toCanvas(e) {
+      const r = canvas.getBoundingClientRect();
+      return {
+        x: (e.clientX - r.left) * (W / r.width),
+        y: (e.clientY - r.top) * (H / r.height)
+      };
+    }
+
+    function inRect(p, r) {
+      return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+    }
+
+    canvas.addEventListener('mousemove', (e) => {
+      const p = toCanvas(e);
+      mouse.x = p.x;
+      mouse.y = p.y;
+      mouse.inside = true;
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      mouse.inside = false;
+    });
+
+    canvas.addEventListener('click', (e) => {
+      const p = toCanvas(e);
+      if (state === 'playing') {
+        shoot(p.x, p.y);
+      } else if (inRect(p, buttonRect)) {
+        startGame();
+      }
+    });
+
+    function startGame() {
+      getAudio(); // unlock sound on the player's click
+      state = 'playing';
+      score = 0;
+      timeLeft = ROUND_TIME;
+      bugs = [];
+      puffs = [];
+    }
+
+    function makeBug() {
+      const big = Math.random() < 0.5;
+      return {
+        x: 80 + Math.random() * (W - 160),
+        y: 80 + Math.random() * 250,
+        vx: (Math.random() - 0.5) * 120,
+        vy: (Math.random() - 0.5) * 80,
+        size: big ? 1.3 : 0.8,
+        points: big ? 2 : 5,   // small mosquitoes are worth more
+        age: 0,
+        fleeing: false,
+        flap: Math.random() * 10
+      };
+    }
+
+    function shoot(x, y) {
+      playShootSound();
+
+      // Check from the front-most mosquito backwards; hit the first one we touch
+      for (let i = bugs.length - 1; i >= 0; i--) {
+        const b = bugs[i];
+        if (b.fleeing) continue;
+        const dist = Math.hypot(x - b.x, y - b.y);
+        if (dist < 28 * b.size) {
+          score += b.points;
+          spawnPuff(b.x, b.y - 5);
+          playHitSound();
+          bugs.splice(i, 1);
+          return;
+        }
+      }
+      // Missing costs nothing
+    }
+
+    function spawnPuff(x, y) {
+      for (let i = 0; i < 14; i++) {
+        const life = 0.6 + Math.random() * 0.4;
+        puffs.push({
+          x: x,
+          y: y,
+          vx: (Math.random() - 0.5) * 160,
+          vy: (Math.random() - 0.5) * 160 - 40,
+          r: 8 + Math.random() * 10,
+          life: life,
+          maxLife: life
+        });
+      }
+    }
+
+    function update(dt) {
+      // Timer counts down only during a round
+      if (state === 'playing') {
+        timeLeft -= dt;
+        if (timeLeft <= 0) {
+          timeLeft = 0;
+          state = 'over';
+          playGameOverSound();
+        }
+      }
+
+      // Keep enough mosquitoes flying (fleeing ones don't count)
+      const active = bugs.filter(b => !b.fleeing).length;
+      for (let i = active; i < MAX_BUGS; i++) {
+        bugs.push(makeBug());
+      }
+
+      for (const b of bugs) {
+        b.flap += dt * 30;
+        b.age += dt;
+
+        if (b.fleeing) {
+          b.y += b.vy * dt;
+          continue;
+        }
+
+        if (b.age >= BUG_LIFE) {
+          // Time's up for this mosquito: fly upward and away
+          b.fleeing = true;
+          b.vy = -200;
+          continue;
+        }
+
+        // Wander around randomly
+        b.vx += (Math.random() - 0.5) * 300 * dt;
+        b.vy += (Math.random() - 0.5) * 300 * dt;
+
+        const speed = Math.hypot(b.vx, b.vy);
+        const maxSpeed = 120;
+        if (speed > maxSpeed) {
+          b.vx = b.vx * maxSpeed / speed;
+          b.vy = b.vy * maxSpeed / speed;
+        }
+
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+
+        // Bounce off the edges of the play area
+        if (b.x < 30) { b.x = 30; b.vx = Math.abs(b.vx); }
+        if (b.x > W - 30) { b.x = W - 30; b.vx = -Math.abs(b.vx); }
+        if (b.y < 50) { b.y = 50; b.vy = Math.abs(b.vy); }
+        if (b.y > H - 150) { b.y = H - 150; b.vy = -Math.abs(b.vy); }
+      }
+
+      // Remove mosquitoes that have flown off the top
+      bugs = bugs.filter(b => !(b.fleeing && b.y < -60));
+
+      // Update smoke puffs
+      for (const p of puffs) {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx *= 0.96;
+        p.vy *= 0.96;
+        p.r += 20 * dt;
+        p.life -= dt;
+      }
+      puffs = puffs.filter(p => p.life > 0);
+    }
+
+    function drawScene() {
+      // Wall
+      const g = ctx.createLinearGradient(0, 0, 0, H - 120);
+      g.addColorStop(0, '#f7e1b5');
+      g.addColorStop(1, '#e9b97f');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H - 120);
+
+      // Sign
+      ctx.fillStyle = '#d9423a';
+      ctx.fillRect(250, 20, 300, 56);
+      ctx.fillStyle = '#fff3d6';
+      ctx.font = 'bold 28px Arial';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('SARI-SARI STORE', 400, 49);
+
+      // Window with sky and a cloud
+      ctx.fillStyle = '#8b5a2b';
+      ctx.fillRect(50, 100, 190, 150);
+      ctx.fillStyle = '#9fd8f0';
+      ctx.fillRect(60, 110, 170, 130);
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(160, 160, 16, 0, Math.PI * 2);
+      ctx.arc(180, 155, 20, 0, Math.PI * 2);
+      ctx.arc(200, 162, 14, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shelves with products
+      const shelfYs = [150, 240, 330];
+      const colors = ['#e74c3c', '#3498db', '#f1c40f', '#2ecc71', '#9b59b6', '#e67e22'];
+      for (const y of shelfYs) {
+        ctx.fillStyle = '#8b5a2b';
+        ctx.fillRect(500, y, 260, 10);
+        for (let i = 0; i < 7; i++) {
+          ctx.fillStyle = colors[(i + y) % colors.length];
+          ctx.fillRect(510 + i * 36, y - 50, 26, 50);
+        }
+      }
+
+      // Counter
+      ctx.fillStyle = '#b06b3a';
+      ctx.fillRect(0, H - 120, W, 120);
+      ctx.fillStyle = '#d89055';
+      ctx.fillRect(0, H - 120, W, 16);
+      ctx.strokeStyle = '#8f5530';
+      ctx.lineWidth = 3;
+      for (let x = 40; x < W; x += 160) {
+        ctx.strokeRect(x, H - 88, 120, 60);
+      }
+
+      // Bottom strip: controls line and credits line
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+      ctx.fillRect(0, H - 44, W, 44);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#fff3d6';
+      ctx.font = 'bold 16px Arial';
+      ctx.fillText('Move mouse to aim. Click to shoot.', 400, H - 30);
+      ctx.fillStyle = '#e8d9b8';
+      ctx.font = '13px Arial';
+      ctx.fillText('Made by MAS, with help from AI.', 400, H - 12);
+    }
+
+    function drawBug(b) {
+      const wing = Math.sin(b.flap) * 0.6;
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.scale(b.size, b.size);
+
+      // Wings
+      ctx.fillStyle = 'rgba(235, 245, 255, 0.75)';
+      ctx.strokeStyle = '#7a8a99';
+      ctx.lineWidth = 1.5;
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.translate(side * 4, -6);
+        ctx.rotate(side * (0.5 + wing));
+        ctx.beginPath();
+        ctx.ellipse(side * 12, 0, 14, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Legs
+      ctx.strokeStyle = '#3a3026';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (const y of [0, 8, 16]) {
+        ctx.moveTo(-6, y);
+        ctx.lineTo(-20, y + 8);
+        ctx.moveTo(6, y);
+        ctx.lineTo(20, y + 8);
+      }
+      ctx.stroke();
+
+      // Body
+      ctx.fillStyle = '#5a4a3c';
+      ctx.beginPath();
+      ctx.ellipse(0, 8, 8, 16, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Body stripes
+      ctx.strokeStyle = '#e8d9b8';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (const y of [4, 12, 20]) {
+        ctx.moveTo(-7, y);
+        ctx.lineTo(7, y);
+      }
+      ctx.stroke();
+
+      // Head
+      ctx.fillStyle = '#4a3f35';
+      ctx.beginPath();
+      ctx.arc(0, -10, 9, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Red eyes
+      ctx.fillStyle = '#e0333a';
+      ctx.beginPath();
+      ctx.arc(-4, -12, 3, 0, Math.PI * 2);
+      ctx.arc(4, -12, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Proboscis (the needle nose)
+      ctx.strokeStyle = '#2a2320';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -18);
+      ctx.lineTo(0, -34);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawPuffs() {
+      for (const p of puffs) {
+        const alpha = Math.max(0, p.life / p.maxLife) * 0.85;
+        ctx.fillStyle = `rgba(200, 200, 200, ${alpha})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawHUD() {
+      ctx.textBaseline = 'middle';
+      ctx.font = 'bold 22px Arial';
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.fillRect(10, 10, 200, 44);
+      ctx.fillRect(590, 10, 200, 44);
+
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'left';
+      ctx.fillText('Score: ' + score, 24, 32);
+      ctx.textAlign = 'right';
+      ctx.fillText('Time: ' + Math.ceil(timeLeft), 776, 32);
+    }
+
+    function drawButton(label) {
+      const r = buttonRect;
+      ctx.fillStyle = '#2ecc71';
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = '#111';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 26px Arial';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, r.x + r.w / 2, r.y + r.h / 2);
+    }
+
+    function drawPanel() {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#fff3d6';
+      ctx.fillRect(170, 110, 460, 280);
+      ctx.strokeStyle = '#111';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(170, 110, 460, 280);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+    }
+
+    function drawStartScreen() {
+      drawPanel();
+      ctx.fillStyle = '#d9423a';
+      ctx.font = 'bold 44px Arial';
+      ctx.fillText('PEST PATROL', 400, 170);
+      ctx.fillStyle = '#333';
+      ctx.font = '20px Arial';
+      ctx.fillText('Shoo the mosquitoes out before closing time!', 400, 225);
+      drawButton('Start');
+    }
+
+    function drawResultScreen() {
+      drawPanel();
+      ctx.fillStyle = '#d9423a';
+      ctx.font = 'bold 44px Arial';
+      ctx.fillText("Time's up!", 400, 170);
+      ctx.fillStyle = '#333';
+      ctx.font = 'bold 30px Arial';
+      ctx.fillText('Final score: ' + score, 400, 230);
+      drawButton('Play again');
+    }
+
+    function drawCrosshair() {
+      if (!mouse.inside) return;
+      const x = mouse.x;
+      const y = mouse.y;
+      ctx.strokeStyle = '#111';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(x, y, 14, 0, Math.PI * 2);
+      ctx.moveTo(x - 22, y);
+      ctx.lineTo(x - 8, y);
+      ctx.moveTo(x + 8, y);
+      ctx.lineTo(x + 22, y);
+      ctx.moveTo(x, y - 22);
+      ctx.lineTo(x, y - 8);
+      ctx.moveTo(x, y + 8);
+      ctx.lineTo(x, y + 22);
+      ctx.stroke();
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+      drawScene();
+      for (const b of bugs) drawBug(b);
+      drawPuffs();
+
+      if (state === 'playing') {
+        drawHUD();
+        drawCrosshair();
+      } else if (state === 'start') {
+        drawStartScreen();
+      } else if (state === 'over') {
+        drawResultScreen();
+      }
+    }
+
+    let lastTime = performance.now();
+    function loop(now) {
+      let dt = (now - lastTime) / 1000;
+      lastTime = now;
+      if (dt > 0.05) dt = 0.05; // avoid jumps if the tab was in the background
+
+      // Hide the normal cursor only during a round, when the crosshair is used
+      canvas.style.cursor = state === 'playing' ? 'none' : 'pointer';
+
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
